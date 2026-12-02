@@ -2,7 +2,7 @@ use crate::{MaterialCraftApp, i18n::tr, theme::Tokens};
 use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
 use materialcraft_engine::{
-    core::{BaseParameter, FunctionGraph, Node, ParameterInheritance, Value, ValueType},
+    core::{BaseParameter, FunctionGraph, Node, ParameterInheritance, ValueType},
     nodes::ParameterDescriptor,
 };
 use serde_json::json;
@@ -36,19 +36,7 @@ pub(super) fn show(
     ui.push_id((node.id, base.is_some(), &descriptor.id), |ui| {
         let actions_width = 32.0 + if driven { 26.0 } else { 0.0 } + if base.is_some() { 26.0 } else { 0.0 };
         let content_width = (ui.available_width() - actions_width).max(40.0);
-        // The curve and gradient editors are taller than one control row. Reserve their height so
-        // the rows that follow do not overlap the lower part of their pointer area.
-        let literal_height = if base.is_some() || driven {
-            0.0
-        } else {
-            match &descriptor.default {
-                Value::Curve(_) => content_width.min(240.0) * 0.75 + ui.spacing().interact_size.y + ui.spacing().item_spacing.y,
-                Value::Gradient(_) => 30.0 + ui.spacing().interact_size.y + ui.spacing().item_spacing.y,
-                _ => 0.0,
-            }
-        };
-        let row_height = ui.spacing().interact_size.y.max(literal_height);
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_height), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Min), |ui| {
             ui.vertical(|ui| {
                 ui.set_width(content_width);
                 if base.is_some() || driven {
@@ -184,7 +172,7 @@ mod tests {
         let mut app = crate::MaterialCraftApp::headless(materialcraft_engine::sample_session(), crate::UiState::default());
         let id = materialcraft_engine::core::NodeId(app.run("graph.node.add", json!({"def": "curve"})).unwrap()["id"].as_u64().unwrap());
         app.run("graph.select", json!({"ids": [id.0]})).unwrap();
-        let mut harness = Harness::builder().with_size(egui::vec2(420.0, 900.0)).build_ui_state(
+        let mut harness = Harness::builder().with_size(egui::vec2(420.0, 900.0)).allow_missing_glyphs().build_ui_state(
             move |ui, app: &mut crate::MaterialCraftApp| {
                 let node = app.session.graph().unwrap().node(id).unwrap().clone();
                 super::super::node::show(app, ui, &node);

@@ -14,8 +14,26 @@ fn typed(value: &Value) -> JsonValue {
     serde_json::to_value(value).unwrap_or(JsonValue::Null)
 }
 
-/// The literal editor inside a parameter control
+/// The literal editor inside a parameter control.
 pub(super) fn param_row(app: &mut MaterialCraftApp, ui: &mut Ui, node: NodeId, parameter: &ParameterDefinition, current: Value) {
+    // The curve and gradient editors are taller than one control row. Reserve their height here,
+    // on the path every literal takes (`parameter_control::show` calls it too), so the rows that
+    // follow do not overlap the lower part of their pointer area.
+    let reserve = match &current {
+        Value::Curve(_) => Some(ui.available_width().min(240.0) * 0.75 + ui.spacing().interact_size.y + ui.spacing().item_spacing.y),
+        Value::Gradient(_) => Some(30.0 + ui.spacing().interact_size.y + ui.spacing().item_spacing.y),
+        _ => None,
+    };
+    if let Some(height) = reserve {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            param_row_body(app, ui, node, parameter, current);
+        });
+    } else {
+        param_row_body(app, ui, node, parameter, current);
+    }
+}
+
+fn param_row_body(app: &mut MaterialCraftApp, ui: &mut Ui, node: NodeId, parameter: &ParameterDefinition, current: Value) {
     let tokens = Tokens::get(ui.ctx());
     match current {
         Value::Float(mut value) => {
