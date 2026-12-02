@@ -130,10 +130,16 @@ pub(crate) fn shortcuts(app: &mut MaterialCraftApp, ctx: &egui::Context) -> bool
         (input.events.iter().any(|event| matches!(event, egui::Event::Copy)), input.events.iter().any(|event| matches!(event, egui::Event::Paste(_))))
     });
     if copy || paste {
-        if copy && !matches!(target, ExplorerTarget::Package { .. } | ExplorerTarget::Folder { .. } | ExplorerTarget::Graph { .. }) {
+        // A resource or node has no Explorer copy or paste, and label text owns Copy. Leave an
+        // event the Explorer cannot handle for the graph and egui instead of swallowing it.
+        let accepts = matches!(target, ExplorerTarget::Package { .. } | ExplorerTarget::Folder { .. } | ExplorerTarget::Graph { .. })
+            && target.folder(&app.session.pkg).is_some()
+            && if copy { !crate::menus::label_text_selected(ctx) } else { app.session.explorer_clipboard.is_some() };
+        if !accepts {
             return false;
         }
-        ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Copy | egui::Event::Paste(_))));
+        // Consume only the event the Explorer handles.
+        ctx.input_mut(|input| input.events.retain(|event| !(copy && matches!(event, egui::Event::Copy) || paste && matches!(event, egui::Event::Paste(_)))));
         actions::invoke(app, ctx, target, if copy { "explorer.copy" } else { "explorer.paste" });
         return true;
     }
@@ -207,5 +213,90 @@ mod tests {
         harness.event(egui::Event::Copy);
         harness.run_steps(2);
         assert!(harness.state().session.explorer_clipboard.is_none(), "a resource has no Explorer copy");
+    }
+
+    fn app() -> crate::MaterialCraftApp {
+        crate::MaterialCraftApp::headless(materialcraft_engine::sample_session(), crate::UiState::default())
+    }
+
+    /// Run one frame through the shortcut dispatcher and report the events egui kept
+    fn left_after(app: &mut crate::MaterialCraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let mut left = Vec::new();
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            crate::menus::shortcuts(app, ui.ctx());
+            left = ui.input(|input| input.events.clone());
+            ui.label("selectable text");
+        })
+        .textures_delta
+        .clear();
+        left
+    }
+
+    /// Select the drawn label's text so egui owns Copy and Cut again
+    fn select_label_text(ctx: &egui::Context) {
+        let frame = |events: Vec<egui::Event>| {
+            let mut rect = egui::Rect::NOTHING;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| rect = ui.label("selectable text").rect).textures_delta.clear();
+            rect
+        };
+        let rect = frame(Vec::new());
+        let (from, to) = (rect.left_center() + egui::vec2(1.0, 0.0), rect.right_center() - egui::vec2(1.0, 0.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(from)]);
+        frame(vec![button(from, true)]);
+        frame(vec![egui::Event::PointerMoved(to)]);
+        frame(vec![button(to, false)]);
+        frame(Vec::new());
+    }
+
+    #[test]
+    fn paste_with_an_empty_explorer_clipboard_reaches_the_graph() {
+        let mut app = app();
+        app.ui.explorer.hovered = true;
+        app.ui.explorer.selected = Some(ExplorerTarget::Graph { document: app.session.document_id, index: 0 });
+        app.session.explorer_clipboard = None;
+        app.run("edit.selectAll", json!({}));
+        app.run("edit.copy", json!({}));
+        assert!(app.session.clipboard.as_ref().is_some_and(|clip| !clip.nodes.is_empty()), "the graph clipboard holds the selected nodes");
+        let (nodes, graphs) = (app.session.pkg.graphs[0].nodes.len(), app.session.pkg.graphs.len());
+        let ctx = egui::Context::default();
+
+        let left = left_after(&mut app, &ctx, vec![egui::Event::Paste(String::new())]);
+
+        assert!(left.is_empty(), "the graph's paste takes the event");
+        assert!(app.session.pkg.graphs[0].nodes.len() > nodes, "the graph pastes the node clipboard");
+        assert_eq!(app.session.pkg.graphs.len(), graphs, "the Explorer does not also paste its item");
+        assert!(app.session.explorer_clipboard.is_none());
+    }
+
+    #[test]
+    fn paste_on_a_resource_stays_with_egui() {
+        let mut app = app();
+        app.ui.explorer.hovered = true;
+        app.run("explorer.copy", json!({"graph": 0}));
+        app.ui.explorer.selected = Some(ExplorerTarget::Resource { document: app.session.document_id, name: "missing".into() });
+        let graphs = app.session.pkg.graphs.len();
+        let ctx = egui::Context::default();
+
+        let left = left_after(&mut app, &ctx, vec![egui::Event::Paste("text from another app".into())]);
+
+        assert_eq!(left, vec![egui::Event::Paste("text from another app".into())], "a resource takes no Explorer paste");
+        assert_eq!(app.session.pkg.graphs.len(), graphs, "the Explorer does not paste the copied graph");
+        assert!(app.session.explorer_clipboard.is_some(), "the copied graph is still the Explorer clipboard's");
+    }
+
+    #[test]
+    fn copy_with_a_label_selection_stays_with_egui() {
+        let mut app = app();
+        app.ui.explorer.hovered = true;
+        app.ui.explorer.selected = Some(ExplorerTarget::Graph { document: app.session.document_id, index: 0 });
+        app.run("edit.selectAll", json!({}));
+        let ctx = egui::Context::default();
+        select_label_text(&ctx);
+
+        let left = left_after(&mut app, &ctx, vec![egui::Event::Copy]);
+
+        assert_eq!(left, vec![egui::Event::Copy], "egui copies the label's text from this event");
+        assert!(app.session.explorer_clipboard.is_none(), "the event does not also copy the Explorer item");
     }
 }
