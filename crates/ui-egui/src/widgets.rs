@@ -425,17 +425,21 @@ mod tests {
         );
         harness.run_steps(3);
         let well = || By::new().role(egui::Role::ColorWell).label("hex-test");
+        let field = || By::new().role(egui::Role::TextInput).label("Hex colour code");
         harness.get(well()).click_accesskit();
         harness.run_steps(3);
-        harness.get(By::new().role(egui::Role::TextInput).label("Hex colour code")).set_text_value_accesskit("#12");
+        // Focus the field first: only then is the typed draft stored while the popup is open.
+        harness.get(field()).click();
+        harness.run_steps(2);
+        harness.get(field()).set_text_value_accesskit("#12");
         harness.run_steps(3);
+        assert_eq!(harness.get(field()).value().as_deref(), Some("#12"), "the draft survives while the picker is open");
         // Close on the same swatch; its content is not drawn on the closing frame.
         harness.get(well()).click_accesskit();
         harness.run_steps(5);
         harness.get(well()).click_accesskit();
         harness.run_steps(3);
 
-        let field = harness.get(By::new().role(egui::Role::TextInput).label("Hex colour code"));
-        assert_eq!(field.value().as_deref(), Some("#FF0000"), "the current colour, not the stale draft");
+        assert_eq!(harness.get(field()).value().as_deref(), Some("#FF0000"), "the current colour, not the stale draft");
     }
 }
