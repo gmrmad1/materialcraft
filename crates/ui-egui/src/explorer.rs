@@ -131,9 +131,12 @@ pub(crate) fn shortcuts(app: &mut MaterialCraftApp, ctx: &egui::Context) -> bool
     });
     if copy || paste {
         // A resource or node has no Explorer copy or paste, and label text owns Copy. Leave an
-        // event the Explorer cannot handle for the graph and egui instead of swallowing it.
+        // event the Explorer cannot handle for the graph and egui instead of swallowing it. The
+        // target may belong to another open package, so resolve its folder there, not in the
+        // active document.
+        let target_package = app.session.open_packages().into_iter().find(|entry| entry.0 == target.document()).map(|entry| entry.1);
         let accepts = matches!(target, ExplorerTarget::Package { .. } | ExplorerTarget::Folder { .. } | ExplorerTarget::Graph { .. })
-            && target.folder(&app.session.pkg).is_some()
+            && target_package.is_some_and(|package| target.folder(package).is_some())
             && if copy { !crate::menus::label_text_selected(ctx) } else { app.session.explorer_clipboard.is_some() };
         if !accepts {
             return false;
@@ -194,10 +197,11 @@ mod tests {
         harness.event(egui::Event::Copy);
         harness.run_steps(2);
         assert!(harness.state().session.explorer_clipboard.is_some(), "Ctrl+C must copy the selected graph");
+        assert!(harness.state().system_clipboard.as_deref().is_some_and(|marker| !marker.is_empty()), "the Explorer copy makes Paste available");
 
         harness.state_mut().ui.explorer.selected = Some(ExplorerTarget::Package { document: 0 });
         let graphs = harness.state().session.pkg.graphs.len();
-        harness.event(egui::Event::Paste(String::new()));
+        harness.event(egui::Event::Paste("Explorer item".into()));
         harness.run_steps(3);
         assert!(harness.state().session.pkg.graphs.len() > graphs, "Ctrl+V must paste into the selected package");
     }
