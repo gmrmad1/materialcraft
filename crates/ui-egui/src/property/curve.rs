@@ -39,11 +39,13 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &Curve) -> Option<Curve> {
             .map(|(i, _)| i)
     };
     let nearest = pointer.and_then(point_near);
+    let press_origin = ui.input(|i| i.pointer.press_origin());
     // Capture the point on the press, not when egui reports the drag after its threshold: by then
     // the pointer may have moved more than the 10-point grab radius and `nearest` is `None`, so
-    // the drag would start with no point (#204).
+    // the drag would start with no point (#204). Use the press origin, not the frame's latest
+    // pointer position, in case the press and a movement arrived in the same frame.
     if response.hovered() && ui.input(|input| input.pointer.primary_pressed()) {
-        dragging = nearest;
+        dragging = press_origin.or(pointer).and_then(point_near);
     }
     for (i, point) in curve.points.iter().enumerate() {
         let hot = Some(i) == nearest || Some(i) == dragging;
@@ -56,9 +58,9 @@ pub fn curve_editor(ui: &mut Ui, id: &str, curve: &Curve) -> Option<Curve> {
     }
     let mut edited_curve: Option<Curve> = None;
     if response.drag_started() && dragging.is_none() {
-        // The press sample can be lost when egui replays a frame (a discarded layout pass). The
-        // drag start is still recoverable from the current pointer and the total drag delta.
-        dragging = pointer.map(|p| p - response.drag_delta()).and_then(point_near);
+        // The press sample can be lost when egui replays a frame (a discarded layout pass). Recover
+        // from the press origin (the total drag start), not the previous frame's position.
+        dragging = press_origin.or(pointer).and_then(point_near);
     }
     if response.dragged()
         && let (Some(i), Some(pointer_position)) = (dragging, pointer)
