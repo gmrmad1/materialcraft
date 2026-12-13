@@ -7,6 +7,9 @@ pub const PACKAGE_EXT: &str = "sbs";
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Package {
     pub name: String,
+    /// Original SBS format header. The writer chooses its schema revision for new packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
     pub graphs: Vec<Graph>,
     /// Explicit SBS group paths, including folders without graphs
     #[serde(default)]
@@ -32,6 +35,7 @@ impl Package {
     pub fn new(name: &str) -> Package {
         Package {
             name: name.into(),
+            format_version: None,
             graphs: Vec::new(),
             folders: Vec::new(),
             folder_descriptions: Default::default(),
@@ -52,7 +56,9 @@ impl Package {
         {
             let mut parent = path;
             while !parent.is_empty() {
-                folders.insert(parent.to_string());
+                if !folders.insert(parent.to_string()) {
+                    break;
+                }
                 parent = parent.rsplit_once('/').map_or("", |(parent, _)| parent);
             }
         }
