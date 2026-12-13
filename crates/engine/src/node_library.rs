@@ -1,6 +1,7 @@
 //! The node library. Every SBS package in the library folder (`assets/sbs`, or the bundled copies)
 //! is loaded once per process and lends its graphs: function graphs go under Functions (sorted by
-//! their classification tags, with folder fallbacks), other graphs under their attribute category. Native nodes, function operations,
+//! their classification tags, with folder fallbacks), other graphs under the category their
+//! attributes name (`library_category`); graphs marked hidden stay out. Native nodes, function operations,
 //! FX-Map nodes and graph items fill the rest of the tree. A package whose titled frames are library
 //! categories ("Filters - Blurs") can also lay the library out: each node inside a frame becomes an
 //! entry in that category, listed as missing until a package provides it.
@@ -9,6 +10,7 @@ mod library_canvas;
 mod library_entry;
 mod library_item;
 mod library_placement;
+mod library_source;
 pub use library_canvas::LibraryCanvas;
 pub use library_entry::LibraryEntry;
 pub use library_item::LibraryItem;
@@ -17,7 +19,7 @@ use library_placement::LibraryPlacement;
 use materialcraft_core::{Package, PatternNodeKind};
 use materialcraft_formats::sbs::{LayoutItem, library};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The library tree in display order: top-level categories and their sub-categories. The UI adds
 /// Favorites above it
@@ -55,6 +57,55 @@ const SUB_KEYWORDS: &[(&str, &str, &[&str])] = &[
     ("PBR materials", "Stone", &["stone", "rock", "marble", "granite"]),
 ];
 
+/// Category names packages use in their attributes, and the library category they mean
+const PACKAGE_CATEGORIES: &[(&str, &str)] = &[
+    ("Generator", "Texture generators"),
+    ("Filter", "Filters"),
+    ("Material Filter", "Material filters"),
+    ("Material Filters", "Material filters"),
+    ("Mesh Adaptive", "Mesh-based generators"),
+    ("Splines & Paths", "Spline & Path tools"),
+    ("Material", "PBR materials"),
+    ("Scan", "Material filters/Scan processing"),
+    ("SDF function", "MCF functions"),
+    ("3D Function", "MCF functions"),
+    ("3D Functions", "MCF functions"),
+];
+
+/// Tags that name a sub-category in other words: (tag, sub-category)
+const TAG_SUB_CATEGORIES: &[(&str, &str)] = &[
+    ("Noise", "Noises"),
+    ("Pattern", "Patterns"),
+    ("Blur", "Blurs"),
+    ("Effect", "Effects"),
+    ("Transformation", "Transforms"),
+    ("Transform", "Transforms"),
+    ("Primitive", "Primitives"),
+    ("Operator", "Operators"),
+    ("Splines", "Spline tools"),
+    ("Paths", "Path tools"),
+];
+
+/// Tags that move a graph to another category whatever its own says: (tag, category)
+const TAG_CATEGORIES: &[(&str, &str)] = &[("Mesh Adaptive", "Mesh-based generators/Utilities")];
+
+/// Graphs whose attributes name no usable category: (graph identifier, category)
+const GRAPH_CATEGORIES: &[(&str, &str)] = &[
+    ("base_color_2_inputs", "Mesh-based generators/Utilities"),
+    ("base_color_4_inputs", "Mesh-based generators/Utilities"),
+    ("base_color_8_inputs", "Mesh-based generators/Utilities"),
+    ("clamp", "Filters/Adjustments"),
+    ("diffusion_uv", "Filters/Effects"),
+    ("fibonacci_sphere", "Functions/Maths"),
+    ("hemisphere", "Texture generators/Patterns"),
+    ("normal_color", "Texture generators/Patterns"),
+    ("quaternion_axis_angle", "Functions/Maths"),
+    ("quaternion_multiply", "Functions/Maths"),
+    ("quaternion_to_mat3", "Functions/Maths"),
+    ("spot_emboss", "Filters/Effects"),
+    ("vec3_rotate_by_quaternion", "Functions/Maths"),
+];
+
 /// Everything loaded from the library folder
 #[derive(Debug, Default)]
 pub struct NodeLibrary {
@@ -64,63 +115,95 @@ pub struct NodeLibrary {
     pub layouts: Vec<String>,
     pub warnings: Vec<String>,
     placements: Vec<LibraryPlacement>,
+    sources: BTreeMap<String, library_source::LibrarySource>,
+    layout_sources: BTreeMap<String, ([u8; 32], std::ops::Range<usize>)>,
+    pub(crate) preview_revisions: crate::preview_fingerprint::PreviewRevisions,
 }
 
-static SHARED: Mutex<Option<Arc<NodeLibrary>>> = Mutex::new(None);
+mod shared_library;
+use shared_library::SharedLibrary;
+
+static SHARED: std::sync::LazyLock<SharedLibrary> = std::sync::LazyLock::new(SharedLibrary::default);
 
 impl NodeLibrary {
     /// The process's library, loaded on first use
     pub fn shared() -> Arc<NodeLibrary> {
-        let mut shared = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        shared.get_or_insert_with(|| Arc::new(Self::load(&library::files()))).clone()
+        SHARED.get(false, |_| Self::load(&library::files()))
     }
 
     /// Read the library folder again (after packages were added or changed on disk)
     pub fn reload() -> Arc<NodeLibrary> {
-        let library = Arc::new(Self::load(&library::files()));
-        *SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(library.clone());
-        library
+        SHARED.get(true, |previous| Self::load_with_previous(&library::files(), previous))
     }
 
-    /// Load `files` (`sbs://` paths)
+    /// Load the supplied library paths in their declared order.
     pub fn load(files: &[String]) -> NodeLibrary {
+        Self::load_with_previous(files, None)
+    }
+
+    fn load_with_previous(files: &[String], previous: Option<&Self>) -> NodeLibrary {
         let mut out = NodeLibrary::default();
-        for uri in files {
-            let bytes = match library::read(uri) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    out.warnings.push(format!("Library package {uri}: {error}"));
-                    continue;
-                }
-            };
-
-            // A layout's frames name library categories; anything else is a package of graphs
-            let placements = match materialcraft_formats::sbs::read_layout(&bytes, uri) {
-                Ok(frames) => placements(&frames),
-                Err(error) => {
-                    out.warnings.push(format!("Library package {uri}: {error}"));
-                    continue;
-                }
-            };
-            if !placements.is_empty() {
-                out.placements.extend(placements);
-                out.layouts.push(uri.clone());
-                continue;
+        let mut seen = BTreeSet::new();
+        let unique: Vec<_> = files.iter().filter(|uri| seen.insert(*uri)).collect();
+        let load = |uri: &String| library_source::load(uri, previous);
+        #[cfg(not(target_arch = "wasm32"))]
+        let loaded: Vec<_> = {
+            use rayon::prelude::*;
+            // Catalog readers can also be called by a cook worker. Use a separate pool so waiting for
+            // the shared library cannot block the workers that must finish constructing it.
+            const MAX_PARSERS: usize = 8;
+            let workers = std::thread::available_parallelism().map_or(1, usize::from).min(unique.len()).min(MAX_PARSERS);
+            if workers > 1
+                && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+            {
+                pool.install(|| unique.par_iter().map(|uri| load(uri)).collect())
+            } else {
+                unique.iter().map(|uri| load(uri)).collect()
             }
-
-            match materialcraft_formats::sbs::read_sbs(&bytes, uri, &crate::file_cmds::linked_files(uri)) {
-                Ok(mut read) => {
-                    crate::linked_files::normalize_references(&mut read.pkg, uri);
-                    read.warnings.extend(crate::linked_files::load(&mut read.pkg));
-                    out.warnings.extend(read.warnings);
-                    for (path, package) in std::mem::take(&mut read.pkg.dependencies) {
-                        out.packages.entry(path).or_insert(package);
-                    }
-                    out.packages.insert(uri.clone(), Arc::new(read.pkg));
+        };
+        #[cfg(target_arch = "wasm32")]
+        let loaded = unique.iter().map(|uri| load(uri));
+        for (uri, result) in unique.iter().copied().zip(loaded) {
+            match result {
+                Ok(library_source::Loaded::Package(package, source)) => {
+                    out.warnings.extend(source.warnings.iter().cloned());
+                    out.sources.insert(uri.clone(), source);
+                    out.packages.insert(uri.clone(), package);
+                }
+                Ok(library_source::Loaded::Layout(layout, digest)) => {
+                    let start = out.placements.len();
+                    out.placements.extend(layout);
+                    out.layout_sources.insert(uri.clone(), (digest, start..out.placements.len()));
+                    out.layouts.push(uri.clone());
                 }
                 Err(error) => out.warnings.push(format!("Library package {uri}: {error}")),
             }
         }
+
+        let mut registry = Package::new("Library");
+        registry.dependencies = std::mem::take(&mut out.packages);
+        let pending = registry.dependencies.keys().cloned().collect();
+        out.warnings.extend(crate::linked_files::load_references(&mut registry, pending));
+        out.packages = registry.dependencies;
+
+        // Package identities stay distinct while equal immutable resource payloads share storage
+        let mut buffers = BTreeMap::<u64, materialcraft_core::ResourceBytes>::new();
+        for package in out.packages.values().filter(|package| Arc::strong_count(package) > 1) {
+            for resource in &package.resources {
+                buffers.entry(resource.bytes.content_hash()).or_insert_with(|| resource.bytes.clone());
+            }
+        }
+        for package in out.packages.values_mut().filter_map(Arc::get_mut) {
+            for resource in &mut package.resources {
+                match buffers.get(&resource.bytes.content_hash()) {
+                    Some(bytes) if bytes == &resource.bytes => resource.bytes = bytes.clone(),
+                    _ => {
+                        buffers.insert(resource.bytes.content_hash(), resource.bytes.clone());
+                    }
+                }
+            }
+        }
+
         out
     }
 
@@ -139,6 +222,7 @@ impl NodeLibrary {
             {
                 return;
             }
+
             // The same node may sit in two categories; the id keeps each placement apart
             if !ids.insert(entry.id.clone()) {
                 entry.id = format!("{}@{}", entry.id, entry.category);
@@ -153,6 +237,7 @@ impl NodeLibrary {
             let id = format!("item:{}", category.to_ascii_lowercase());
             push(&mut out, entry(id, category, "Graph items", "", item, None));
         }
+
         push(&mut out, entry("node:dot".into(), "Dot node", "Graph items", "A reroute point for wires.", LibraryItem::Node { def: "dot".into() }, None));
 
         for placement in &self.placements {
@@ -178,6 +263,7 @@ impl NodeLibrary {
                 if matches!(definition.id, "input_color" | "input_grayscale" | "input_value" | "output") { "Atomic nodes" } else { definition.category };
             push(&mut out, entry(id, definition.label, category, definition.description, item, None));
         }
+
         for operation in materialcraft_nodes::function::FUNCTIONS {
             let id = format!("function:{}", operation.id);
             if operation.id == "passthrough" || listed.contains(&id) {
@@ -187,20 +273,23 @@ impl NodeLibrary {
             let category = category_path("Function nodes", Some(operation.category));
             push(&mut out, entry(id, operation.label, &category, "", LibraryItem::Operation { operation: operation.id.into() }, None));
         }
+
         for kind in PatternNodeKind::ALL.into_iter().filter(|kind| *kind != PatternNodeKind::Dot) {
             let id = format!("pattern:{}", kind.native_id());
             push(&mut out, entry(id, kind.label(), "FxMap nodes", "", LibraryItem::Pattern { kind }, None));
         }
 
         for (path, package) in dependencies.iter().filter(|(path, _)| path.starts_with("sbs://")) {
+            // Loose functions beside material graphs are those graphs' helpers
+            let helpers_hidden = package.graphs.iter().any(|graph| graph.function.is_none());
             for graph in &package.graphs {
                 let name = graph.sbs_path();
-                if placed_graphs.contains(&(path.clone(), name.clone())) {
+                if graph.attributes.hide_in_library || placed_graphs.contains(&(path.clone(), name.clone())) {
                     continue;
                 }
 
                 if graph.function.is_some() {
-                    for category in function_categories(graph) {
+                    for category in function_categories(graph, helpers_hidden) {
                         let placement = LibraryPlacement { category, item: LayoutItem::FunctionInstance { package: path.clone(), graph: name.clone() } };
                         if let Some(entry) = resolve(&placement, dependencies) {
                             push(&mut out, entry);
@@ -210,7 +299,7 @@ impl NodeLibrary {
                 }
 
                 let placement = if graph.nodes.iter().any(|node| node.def == "output") {
-                    let category = known_category(&graph.attributes.category).unwrap_or_else(|| "Other".into());
+                    let category = library_category(graph).unwrap_or_else(|| "Other".into());
                     LibraryPlacement { category, item: LayoutItem::Instance { package: path.clone(), graph: name, outputs: Vec::new() } }
                 } else {
                     continue;
@@ -221,6 +310,7 @@ impl NodeLibrary {
                 }
             }
         }
+
         out
     }
 }
@@ -334,8 +424,37 @@ fn known_category(text: &str) -> Option<String> {
     Some(category_path(top, sub))
 }
 
-/// Function tags select filters; explicit category paths and package paths remain fallbacks.
-fn function_categories(graph: &materialcraft_core::Graph) -> Vec<String> {
+/// The library category a graph's attributes place it in: its category names the top level, in the
+/// tree's words or a package's, and its first matching tag the sub-category
+fn library_category(graph: &materialcraft_core::Graph) -> Option<String> {
+    let attributes = &graph.attributes;
+    let tags = || attributes.tags.split([',', ';']).map(str::trim).filter(|tag| !tag.is_empty());
+    let named = |table: &[(&str, &str)], text: &str| table.iter().find(|(name, _)| key(name) == key(text)).map(|(_, category)| (*category).to_string());
+
+    if let Some(category) = named(GRAPH_CATEGORIES, graph.sbs_path().rsplit('/').next().unwrap_or_default()) {
+        return Some(category);
+    }
+
+    if let Some(category) = tags().find_map(|tag| named(TAG_CATEGORIES, tag)) {
+        return Some(category);
+    }
+
+    let category = named(PACKAGE_CATEGORIES, &attributes.category).or_else(|| known_category(&attributes.category))?;
+    if category.contains('/') {
+        return Some(category);
+    }
+
+    let (top, subs) = CATEGORIES.iter().find(|(name, _)| *name == category)?;
+    let sub = tags().find_map(|tag| {
+        let tag = TAG_SUB_CATEGORIES.iter().find(|(name, _)| key(name) == key(tag)).map_or(tag, |(_, sub)| sub);
+        subs.iter().find(|sub| key(sub) == key(tag))
+    });
+    Some(sub.map_or_else(|| sub_category(top, &graph.sbs_path()), |sub| category_path(top, Some(sub))))
+}
+
+/// Function tags select filters; explicit category paths and package paths remain fallbacks. With
+/// `helpers_hidden`, a function that names no category outside the `Functions` folder is not listed
+fn function_categories(graph: &materialcraft_core::Graph, helpers_hidden: bool) -> Vec<String> {
     let subcategories = CATEGORIES.iter().find(|(name, _)| *name == "Functions").map_or(&[][..], |(_, subcategories)| *subcategories);
     let mut categories = Vec::new();
     for tag in graph.attributes.tags.split([',', ';']) {
@@ -348,9 +467,16 @@ fn function_categories(graph: &materialcraft_core::Graph) -> Vec<String> {
             }
         }
     }
+
     if categories.is_empty() {
-        categories.push(known_category(&graph.attributes.category).unwrap_or_else(|| function_category(&graph.sbs_path())));
+        let path = graph.sbs_path();
+        match library_category(graph) {
+            Some(category) => categories.push(category),
+            None if helpers_hidden && !path.starts_with("Functions/") => {}
+            None => categories.push(function_category(&path)),
+        }
     }
+
     categories
 }
 

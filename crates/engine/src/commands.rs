@@ -64,8 +64,12 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::node_info_commands::specs());
         v.extend(crate::atomic_sample_commands::specs());
         v.extend(crate::material_cmds::specs());
+        v.extend(crate::material_bake::specs());
         v.extend(crate::edit_cmds::specs());
         v.extend(crate::document_history_commands::specs());
+        v.extend(crate::library_cache_commands::specs());
+        v.push(crate::cook_resources::command());
+        v.extend(crate::graph_grid_commands::specs());
         v.extend(crate::embedded_edit_commands::specs());
         v.extend(crate::graph_cmds::specs());
         v.extend(crate::exposed_input_commands::specs());
@@ -86,6 +90,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::connection_commands::specs());
         v.extend(crate::value_input_commands::specs());
         v.extend(crate::view_cmds::specs());
+        v.extend(crate::display_cmds::specs());
+        v.extend(crate::view3d_commands::specs());
+        v.extend(crate::save_all_commands::specs());
         v.extend(crate::material_preview_commands::specs());
         v.extend(crate::wire_cmds::specs());
         v
@@ -99,9 +106,13 @@ pub fn find(id: &str) -> Option<&'static CommandSpec> {
 /// Run a command by id with JSON params (empty params = defaults, never a dialog)
 pub fn execute(s: &mut Session, id: &str, params: &J) -> Result<J> {
     let spec = find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+    if matches!(id, "edit.delete" | "edit.deleteRelink") && params.get("wires").is_some_and(|wires| wires.as_array().is_none_or(|wires| !wires.is_empty())) {
+        return crate::edit_cmds::delete_with_wires(s, id, params);
+    }
     if let Some(result) = crate::selection_commands::execute(s, id, params) {
         return result;
     }
+
     (spec.enabled)(s).map_err(|why| EngineError::Disabled { cmd: id.to_string(), why })?;
     let result = (spec.run)(s, params)?;
     if !s.selection.is_empty() || s.annotation_selection.is_some_and(|selection| !s.annotation_target.items(s).is_ok_and(|items| selection.exists(&items))) {
@@ -127,7 +138,7 @@ pub fn list(s: &Session, filter: Option<&str>) -> J {
     )
 }
 
-// ---------- param helpers ----------
+// Shared parameter parsing for commands
 
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -175,9 +186,15 @@ pub(crate) fn ids_param(s: &Session, cmd: &str, p: &J) -> Result<Vec<NodeId>> {
     };
 
     let g = s.graph()?;
-    for id in &ids {
+    if let [id] = ids.as_slice() {
         g.node(*id).map_err(|_| bad(cmd, format!("no node {}", id.0)))?;
+    } else if !ids.is_empty() {
+        let present: std::collections::BTreeSet<_> = g.nodes.iter().map(|node| node.id).collect();
+        if let Some(id) = ids.iter().find(|id| !present.contains(id)) {
+            return Err(bad(cmd, format!("no node {}", id.0)));
+        }
     }
+
     Ok(ids)
 }
 
